@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileVault – File & Text Encryption Tool</title>
+<style>
+:root{--bg:#ece9e2;--panel:#fff;--ink:#1d2b2a;--muted:#5d6b69;--line:#d3d0c7;--brand:#0f5c52;--brand2:#0b4740;--err:#b3261e;--ok:#1b7a43}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI",system-ui,sans-serif;line-height:1.5}
+header{background:var(--brand);color:#fff;padding:28px 20px}
+header h1{margin:0;font-size:1.8rem}
+header p{margin:6px 0 0;color:#cfe6e2;max-width:62ch}
+main{max-width:720px;margin:24px auto;padding:0 16px}
+.tabs{display:flex;gap:0;margin-bottom:-1px}
+.tabs button{flex:0 0 auto;padding:10px 22px;border:1px solid var(--line);border-bottom:0;background:#dedbd2;color:var(--ink);border-radius:6px 6px 0 0;cursor:pointer;font-size:1rem}
+.tabs button[aria-selected=true]{background:var(--panel);font-weight:700}
+.panel{background:var(--panel);border:1px solid var(--line);padding:22px;border-radius:0 6px 6px 6px}
+label{display:block;font-weight:600;margin:14px 0 6px}
+textarea,input[type=password],input[type=file]{width:100%;padding:11px;font-size:1rem;border:2px solid var(--line);border-radius:4px;font-family:inherit}
+textarea{min-height:110px;font-family:Consolas,monospace;resize:vertical}
+input:focus,textarea:focus,button:focus-visible{outline:3px solid #3aa595;outline-offset:1px}
+.btns{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+.btns button,.dl{background:var(--brand);color:#fff;border:0;border-radius:4px;padding:11px 20px;font-size:1rem;cursor:pointer;text-decoration:none;display:inline-block}
+.btns button.alt{background:#fff;color:var(--brand);border:2px solid var(--brand)}
+.btns button:hover,.dl:hover{background:var(--brand2);color:#fff}
+#status{margin-top:16px;padding:12px;border-radius:4px;display:none;word-break:break-word}
+#status.err{display:block;background:#fbe9e7;color:var(--err)}
+#status.ok{display:block;background:#e6f4ea;color:var(--ok)}
+#status.info{display:block;background:#eef2f1;color:var(--ink)}
+#result{margin-top:14px}
+#result textarea{min-height:90px}
+.note{color:var(--muted);font-size:.92rem;margin-top:18px}
+code{background:#eef2f1;padding:1px 5px;border-radius:3px}
+</style>
+</head>
+<body>
+<header>
+  <h1>FileVault</h1>
+  <p>Lock sensitive files and messages with a password using AES-256 encryption. Everything happens in your browser; your data and password never leave your device.</p>
+</header>
+<main>
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tabText" aria-selected="true">Text</button>
+    <button role="tab" id="tabFile" aria-selected="false">File</button>
+  </div>
+  <div class="panel">
+    <div id="textMode">
+      <label for="msg">Message, or encrypted text to decrypt</label>
+      <textarea id="msg" placeholder="Type or paste here"></textarea>
+    </div>
+    <div id="fileMode" hidden>
+      <label for="file">Choose a file (to encrypt, or a <code>.fvault</code> file to decrypt)</label>
+      <input id="file" type="file">
+      <div class="note" id="finfo"></div>
+    </div>
+
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="new-password" placeholder="Choose a strong password">
+
+    <div class="btns">
+      <button id="encBtn" type="button">Encrypt</button>
+      <button id="decBtn" type="button" class="alt">Decrypt</button>
+    </div>
+
+    <div id="status" role="status"></div>
+    <div id="result"></div>
+
+    <p class="note">How it works: your password is turned into a 256-bit key with PBKDF2 (250,000 rounds of SHA-256 and a random salt). The data is then sealed with AES-256-GCM, which also detects tampering. If you forget the password, the data cannot be recovered. Keep files under about 100 MB.</p>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let mode = "text";
+
+function setMode(m){
+  mode = m;
+  $("textMode").hidden = m !== "text";
+  $("fileMode").hidden = m !== "file";
+  $("tabText").setAttribute("aria-selected", m === "text");
+  $("tabFile").setAttribute("aria-selected", m === "file");
+  say("", ""); $("result").innerHTML = "";
+}
+$("tabText").onclick = () => setMode("text");
+$("tabFile").onclick = () => setMode("file");
+
+function say(msg, cls){
+  const s = $("status");
+  s.textContent = msg; s.className = msg ? cls : "";
+}
+
+async function getKey(pw, salt){
+  const base = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    {name:"PBKDF2", salt, iterations:250000, hash:"SHA-256"},
+    base, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]);
+}
+
+// Output format: "FVT1" (4) + salt (16) + iv (12) + AES-GCM ciphertext
+async function encryptBytes(bytes, name, pw){
+  const nb = enc.encode(name);
+  const payload = new Uint8Array(2 + nb.length + bytes.length);
+  payload[0] = nb.length >> 8; payload[1] = nb.length & 255;
+  payload.set(nb, 2); payload.set(bytes, 2 + nb.length);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv}, await getKey(pw, salt), payload));
+  const out = new Uint8Array(32 + ct.length);
+  out.set(enc.encode("FVT1"), 0); out.set(salt, 4); out.set(iv, 20); out.set(ct, 32);
+  return out;
+}
+async function decryptBytes(data, pw){
+  if(data.length < 48 || dec.decode(data.slice(0,4)) !== "FVT1") throw new Error("This is not data encrypted by FileVault.");
+  const salt = data.slice(4,20), iv = data.slice(20,32);
+  let p;
+  try{ p = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM", iv}, await getKey(pw, salt), data.slice(32))); }
+  catch(e){ throw new Error("Wrong password, or the data was changed."); }
+  const n = (p[0] << 8) | p[1];
+  return {name: dec.decode(p.slice(2, 2 + n)), bytes: p.slice(2 + n)};
+}
+function toB64(u8){ let s=""; for(let i=0;i<u8.length;i+=8192) s += String.fromCharCode.apply(null, u8.subarray(i,i+8192)); return btoa(s); }
+function fromB64(t){ const s = atob(t.replace(/\s+/g,"")); const u = new Uint8Array(s.length); for(let i=0;i<s.length;i++) u[i]=s.charCodeAt(i); return u; }
+async function sha256(u8){ const h = new Uint8Array(await crypto.subtle.digest("SHA-256", u8)); return [...h].map(b=>b.toString(16).padStart(2,"0")).join(""); }
+function fmtSize(n){ return n < 1024 ? n+" B" : n < 1048576 ? (n/1024).toFixed(1)+" KB" : (n/1048576).toFixed(1)+" MB"; }
+
+function offerDownload(bytes, filename, label){
+  const url = URL.createObjectURL(new Blob([bytes]));
+  $("result").innerHTML = "";
+  const a = document.createElement("a");
+  a.className = "dl"; a.href = url; a.download = filename; a.textContent = label + ": " + filename;
+  $("result").appendChild(a);
+}
+
+$("file").onchange = () => {
+  const f = $("file").files[0];
+  $("finfo").textContent = f ? f.name + " (" + fmtSize(f.size) + ")" : "";
+};
+
+async function run(action){
+  const pw = $("pw").value;
+  $("result").innerHTML = "";
+  if(!pw){ say("Enter a password first.", "err"); return; }
+  if(window.crypto && !crypto.subtle){ say("Your browser blocked encryption. Open this page over https (GitHub Pages) or use Chrome/Edge.", "err"); return; }
+  say("Working…", "info");
+  try{
+    if(mode === "text"){
+      const text = $("msg").value;
+      if(!text.trim()){ say("Type or paste some text first.", "err"); return; }
+      if(action === "enc"){
+        const out = toB64(await encryptBytes(enc.encode(text), "", pw));
+        $("result").innerHTML = '<label for="out">Encrypted text (copy and share this)</label><textarea id="out" readonly></textarea><div class="btns"><button type="button" id="cp">Copy</button></div>';
+        $("out").value = out;
+        $("cp").onclick = async () => { await navigator.clipboard.writeText(out); $("cp").textContent = "Copied"; };
+        say("Text encrypted successfully.", "ok");
+      } else {
+        let bytes; try{ bytes = fromB64(text); }catch(e){ throw new Error("This is not valid encrypted text."); }
+        const r = await decryptBytes(bytes, pw);
+        $("result").innerHTML = '<label for="out">Decrypted message</label><textarea id="out" readonly></textarea>';
+        $("out").value = dec.decode(r.bytes);
+        say("Text decrypted successfully.", "ok");
+      }
+    } else {
+      const f = $("file").files[0];
+      if(!f){ say("Choose a file first.", "err"); return; }
+      if(f.size > 100*1024*1024){ say("File is too large. Please use a file under 100 MB.", "err"); return; }
+      const data = new Uint8Array(await f.arrayBuffer());
+      if(action === "enc"){
+        const out = await encryptBytes(data, f.name, pw);
+        offerDownload(out, f.name + ".fvault", "Download encrypted file");
+        say("Encrypted " + f.name + " (" + fmtSize(f.size) + "). Original SHA-256: " + await sha256(data), "ok");
+      } else {
+        const r = await decryptBytes(data, pw);
+        offerDownload(r.bytes, r.name || "decrypted_file", "Download decrypted file");
+        say("Decrypted successfully. Restored SHA-256: " + await sha256(r.bytes), "ok");
+      }
+    }
+  }catch(e){ say(e.message || "Something went wrong.", "err"); }
+}
+$("encBtn").onclick = () => run("enc");
+$("decBtn").onclick = () => run("dec");
+</script>
+</body>
+</html>
